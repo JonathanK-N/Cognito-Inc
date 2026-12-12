@@ -1,5 +1,6 @@
 from flask import Flask, Response, render_template, request, jsonify, session, redirect, url_for, g, send_from_directory, abort
 import uuid
+import threading
 import hmac
 import hashlib
 import os
@@ -30,6 +31,9 @@ ADMIN_PASSWORD     = os.environ.get('ADMIN_PASSWORD', '')
 NVIDIA_API_KEY     = os.environ.get('NVIDIA_API_KEY')
 NVIDIA_MODEL       = os.environ.get('NVIDIA_MODEL', 'meta/llama-3.1-8b-instruct')
 DATABASE_PATH      = os.environ.get('DATABASE_PATH', 'cognito.db')
+# Cognito OS : chaque demande du formulaire de contact arrive aussi dans le pipeline
+COGNITO_OS_URL       = os.environ.get('COGNITO_OS_URL', 'https://os.cognito-inc.ca').rstrip('/')
+COGNITO_OS_LEADS_KEY = os.environ.get('COGNITO_OS_LEADS_KEY')
 UPLOAD_DIR         = os.path.join(os.path.dirname(os.path.abspath(DATABASE_PATH)), 'uploads')
 
 # --- Coordonnées Cognito Inc. ---
@@ -600,6 +604,12 @@ def send_message():
 
         service_label = SERVICE_LABELS.get(service, 'Non précisé')
 
+        # Copie dans le pipeline de Cognito OS (l'accusé de réception part déjà d'ici)
+        forward_lead_to_cognito_os({
+            'name': name, 'email': email, 'phone': phone, 'company': company,
+            'message': message, 'service': service_label, 'source': 'site', 'acknowledge': False,
+        })
+
         # Notification Telegram : détails de la demande + brouillon IA, avec boutons d'action
         host = os.environ.get('RAILWAY_PUBLIC_DOMAIN') or request.host
         token = email_token_serializer.dumps(msg_id)
@@ -623,6 +633,24 @@ def send_message():
         return jsonify({'success': True, 'message': 'Merci ! Votre demande a bien été envoyée. Un courriel de confirmation vient de vous être adressé.'})
     except Exception:
         return jsonify({'success': False, 'message': "Erreur lors de l'envoi du message"}), 500
+
+def forward_lead_to_cognito_os(payload):
+    """Envoie la demande à Cognito OS (/api/leads). Best-effort, en arrière-plan : n'échoue jamais la requête."""
+    if not COGNITO_OS_LEADS_KEY:
+        return
+    def _send():
+        try:
+            r = requests.post(
+                f'{COGNITO_OS_URL}/api/leads',
+                json=payload,
+                headers={'Authorization': f'Bearer {COGNITO_OS_LEADS_KEY}'},
+                timeout=10,
+            )
+            if r.status_code >= 300:
+                app.logger.warning('Cognito OS a refusé le lead : %s %s', r.status_code, r.text[:200])
+        except requests.RequestException as exc:
+            app.logger.warning('Cognito OS injoignable : %s', exc)
+    threading.Thread(target=_send, daemon=True).start()
 
 def _go_email_page(title, message, status='success'):
     return render_template('action_result.html', title=title, message=message, status=status)
